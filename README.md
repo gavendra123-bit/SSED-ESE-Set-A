@@ -213,3 +213,266 @@ An example error-rate expression, if the relevant metric labels are available:
 ---
 
 Best of Luck
+
+---
+
+# Solution — Online Bookstore on Kubernetes + Monitoring
+
+## Application images
+
+| Component | Image |
+|---|---|
+| Backend | `gavendra123-bit/bookstore-backend:1.0.0` |
+| Frontend | `gavendra123-bit/bookstore-frontend:1.0.0` |
+
+Docker Hub user: `gavendra123-bit`. Retag the images if you push to a different registry or account.
+
+## Q1 — Containerization and Kubernetes Deployment
+
+### 1. Build and push images
+
+```bash
+docker build -t gavendra123-bit/bookstore-backend:1.0.0 ./backend
+docker build -t gavendra123-bit/bookstore-frontend:1.0.0 ./frontend
+
+docker login
+docker push gavendra123-bit/bookstore-backend:1.0.0
+docker push gavendra123-bit/bookstore-frontend:1.0.0
+```
+
+If you use Minikube and do not want to push to Docker Hub, load the images into Minikube instead:
+
+```bash
+minikube image build -t gavendra123-bit/bookstore-backend:1.0.0 ./backend
+minikube image build -t gavendra123-bit/bookstore-frontend:1.0.0 ./frontend
+```
+
+### 2. Local test with Docker Compose
+
+```bash
+docker compose up -d --build
+curl http://localhost:8080/api/books
+curl -X POST http://localhost:8080/api/orders -H 'Content-Type: application/json' -d '{"bookIds":[1]}'
+docker compose down
+```
+
+Application URL: `http://localhost:8080`.
+
+### 3. Deploy to Kubernetes
+
+```bash
+minikube start
+kubectl apply -f k8s/00-namespace.yaml
+kubectl apply -f k8s/01-configmap.yaml
+kubectl apply -f k8s/02-secret.yaml
+kubectl apply -f k8s/03-database-pvc.yaml
+kubectl apply -f k8s/04-database.yaml
+kubectl apply -f k8s/05-backend.yaml
+kubectl apply -f k8s/06-frontend.yaml
+kubectl apply -f k8s/07-ingress.yaml
+kubectl apply -f k8s/08-hpa.yaml
+kubectl apply -f k8s/09-prometheus.yaml
+kubectl apply -f k8s/10-grafana.yaml
+```
+
+Or apply all files at once:
+
+```bash
+kubectl apply -f k8s/
+```
+
+### 4. What each manifest does
+
+| File | Resources |
+|---|---|
+| `00-namespace.yaml` | Namespace `bookstore` |
+| `01-configmap.yaml` | ConfigMap `bookstore-config` with `DB_HOST`, `DB_NAME`, `DB_PORT`, `APP_PORT` |
+| `02-secret.yaml` | Secret `bookstore-secret` with PostgreSQL user and password |
+| `03-database-pvc.yaml` | PVC `bookstore-db-pvc` (1Gi) for PostgreSQL data |
+| `04-database.yaml` | PostgreSQL Deployment and ClusterIP Service `db` (port 5432) |
+| `05-backend.yaml` | Backend Deployment (2 replicas, probes on `/health`, requests/limits) and ClusterIP Service `backend` (port 3000) |
+| `06-frontend.yaml` | Frontend Deployment (2 replicas, requests/limits) and NodePort Service `frontend` (port 80, nodePort 30080) |
+| `07-ingress.yaml` | Ingress `bookstore-ingress` for host `bookstore.local` |
+| `08-hpa.yaml` | HorizontalPodAutoscaler for the backend (2 to 5 replicas, 60% CPU target) |
+| `09-prometheus.yaml` | Prometheus ServiceAccount, RBAC, ConfigMap, Deployment, NodePort Service (30090) |
+| `10-grafana.yaml` | Grafana Deployment, Provisioned Prometheus data source, alert rule, NodePort Service (30030) |
+
+Backend gets the database connection string from the `DATABASE_URL` environment variable. It is built from the ConfigMap and Secret values and uses the Service DNS name `db.bookstore.svc.cluster.local` (short name `db` inside the namespace).
+
+### 5. Verify deployment
+
+```bash
+kubectl get pods -n bookstore
+kubectl get svc -n bookstore
+kubectl get pvc -n bookstore
+kubectl get ingress -n bookstore
+kubectl get configmap,secret -n bookstore
+```
+
+Wait until all Pods are `Running` and `1/1 Ready`.
+
+### 6. Application URLs
+
+- Frontend (NodePort): `http://$(minikube ip):30080`
+- Frontend (port-forward): run `kubectl -n bookstore port-forward svc/frontend 8080:80`, then open `http://localhost:8080`
+- Prometheus: `http://$(minikube ip):30090`
+- Grafana: `http://$(minikube ip):30030` (user `admin`, password `admin`)
+
+If Ingress is enabled in Minikube (`minikube addons enable ingress`), add `$(minikube ip) bookstore.local` to `/etc/hosts` and open `http://bookstore.local`.
+
+### 7. Test API through the frontend
+
+```bash
+curl http://$(minikube ip):30080/api/books
+curl -X POST http://$(minikube ip):30080/api/orders \
+  -H 'Content-Type: application/json' \
+  -d '{"bookIds":[1]}'
+curl http://$(minikube ip):30080/health
+```
+
+Expected: `/api/books` returns the seeded books, `/api/orders` returns `201` with `Demo order accepted`, `/health` returns `{"status":"ok"}`.
+
+## Q2 — Monitoring, Dashboarding and Alerting
+
+### 1. Backend metrics
+
+The backend uses `prom-client` and already exposes:
+
+- `http_requests_total{method, route, status_code}` — HTTP request counter
+- `process_*` and `nodejs_*` default metrics from `collectDefaultMetrics()`
+- `/metrics` on port 3000
+
+Check manually:
+
+```bash
+kubectl -n bookstore port-forward svc/backend 3000:3000
+curl http://localhost:3000/metrics | grep http_requests_total
+```
+
+### 2. Prometheus scrape configuration
+
+`prometheus/prometheus.yml` (also mounted from ConfigMap `prometheus-config` in `k8s/09-prometheus.yaml`) has:
+
+- `bookstore-backend`: scrapes `backend.bookstore.svc.cluster.local:3000/metrics`
+- `kubernetes-cadvisor`: scrapes node cAdvisor metrics through the Kubernetes API for container CPU usage
+- `prometheus`: scrapes itself
+
+Verify target status: open Prometheus at `http://$(minikube ip):30090/targets`. The `bookstore-backend` target must be `UP`.
+
+### 3. PromQL queries and explanation
+
+**Query 1 — HTTP request rate**
+
+```promql
+sum(rate(http_requests_total[5m]))
+```
+
+Shows the average number of HTTP requests per second to the backend over the last 5 minutes.
+
+**Query 2 — HTTP requests grouped by status code**
+
+```promql
+sum by (status_code) (http_requests_total)
+```
+
+Shows total requests split by status code (`200`, `201`, `404`, `500`, and so on).
+
+**Query 3 — CPU usage for containers in the bookstore namespace**
+
+```promql
+sum(rate(container_cpu_usage_seconds_total{namespace="bookstore", container!="", container!="POD"}[5m]))
+```
+
+Shows total CPU cores used per second by containers in the `bookstore` namespace. This data comes from the `kubernetes-cadvisor` scrape job.
+
+### 4. Grafana dashboard
+
+1. Open Grafana at `http://$(minikube ip):30030` (login `admin` / `admin`).
+2. The Prometheus data source `http://prometheus.bookstore.svc.cluster.local:9090` is provisioned automatically.
+3. Go to **Dashboards -> New -> Import**, upload `grafana/online-bookstore-dashboard.json`, and select the Prometheus data source.
+4. Dashboard name: **Online Bookstore Monitoring**.
+
+Panels:
+
+| Panel | Query | Visualization |
+|---|---|---|
+| HTTP Request Rate | `sum(rate(http_requests_total{job="bookstore-backend"}[5m]))` | Time series |
+| HTTP Requests by Status Code | `sum by (status_code) (http_requests_total{job="bookstore-backend"})` | Time series |
+| Backend CPU Usage | `sum(rate(container_cpu_usage_seconds_total{namespace="bookstore", container!="", container!="POD", pod=~"backend-.*"}[5m]))` | Time series |
+| Backend Pods Ready | `sum(kube_pod_status_ready{namespace="bookstore", condition="true", pod=~"backend-.*"})` | Stat |
+
+Note: the "Backend Pods Ready" panel needs `kube-state-metrics` (the task allows this: "if kube-state-metrics is available"). If it is not installed, enable it in Minikube (`minikube addons enable kube-state-metrics` or install the manifest) or keep the panel and explain it in the report.
+
+Generate some traffic so the panels show data:
+
+```bash
+for i in $(seq 1 30); do curl -s http://$(minikube ip):30080/api/books > /dev/null; done
+```
+
+### 5. Alert rule
+
+Rule name: **Online Bookstore High HTTP 5xx Error Rate**
+
+- Error-rate expression:
+
+```promql
+(
+  sum(rate(http_requests_total{job="bookstore-backend", status_code=~"5.."}[5m]))
+  /
+  clamp_min(sum(rate(http_requests_total{job="bookstore-backend"}[5m])), 0.001)
+) * 100
+
+and
+
+sum(rate(http_requests_total{job="bookstore-backend"}[5m])) > 0.017
+```
+
+- Condition: value `> 5` (percent) for `2m` (2 consecutive minutes).
+- Evaluation interval: `1m` (group `online-bookstore-alerts`).
+- Minimum-traffic condition: the `and sum(rate(...)) > 0.017` part means the rule fires only when there are at least about 1 request per minute. When there is no traffic, the rule does not fire (no false alerts). `clamp_min(..., 0.001)` also prevents division by zero.
+- `noDataState: OK` treats missing data as normal.
+
+The rule is provisioned by `k8s/10-grafana.yaml` from the `grafana-alerting` ConfigMap. You can also create it in the UI: **Alerting -> Alert rules -> New alert rule**, set the query above, threshold `> 5`, pending period `2m`, evaluation group interval `1m`, folder `Online Bookstore`.
+
+**Controlled test (no real failure needed):**
+
+1. Stop the database to make backend requests return HTTP 500:
+
+```bash
+kubectl -n bookstore scale deployment db --replicas=0
+for i in $(seq 1 60); do curl -s -o /dev/null http://$(minikube ip):30080/api/books; sleep 1; done
+```
+
+2. Watch the alert rule in Grafana (**Alerting -> Alert rules**). It goes from `Normal` to `Pending` and then `Firing` after about 2 minutes.
+3. Restore the database and confirm the alert returns to `Normal`:
+
+```bash
+kubectl -n bookstore scale deployment db --replicas=1
+```
+
+Alternatively, use **Preview alert rule** in Grafana to show the evaluation result without changing the cluster.
+
+### 6. Monitoring verification
+
+- Prometheus targets: `http://$(minikube ip):30090/targets` shows `bookstore-backend` as `UP` and `kubernetes-cadvisor` as `UP`.
+- Run the three PromQL queries in Prometheus UI (`http://$(minikube ip):30090`) and capture screenshots.
+- Grafana dashboard **Online Bookstore Monitoring** shows all 4 panels with data.
+- Grafana **Alerting -> Alert rules** shows the rule and its evaluation status.
+
+### 7. Screenshots to capture
+
+- `kubectl get pods,svc,pvc -n bookstore`
+- Frontend page with books and a demo order alert
+- `curl` output for `/api/books` and `/api/orders`
+- Backend `/metrics` output
+- Prometheus targets page
+- Prometheus query results (3 PromQL queries)
+- Grafana dashboard with all panels
+- Grafana alert rule configuration and firing state
+
+### 8. Teardown
+
+```bash
+kubectl delete namespace bookstore
+docker compose down -v
+```
